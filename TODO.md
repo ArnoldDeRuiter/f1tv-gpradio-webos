@@ -37,6 +37,74 @@ Confirmed live: smooth playback for several minutes at a time, rewind
 latency dropped from ~10s to sub-second, `max_write_gap` dropped from a
 routine 8-9s to ~0.3s.
 
+## Open: record errors so radio silences and crashes can be explained (planned 2026-11-08)
+
+Two recurring problems with no evidence left behind afterwards: the GP Radio
+stream going silent for about a minute, and F1TV crashing to the home screen.
+The daemon already logs most of what's needed (2 s monitor line: player alive,
+PulseAudio corked/muted, load, memory; stall restarts), but only to
+`/tmp/f1tvgpradio-overlay.log`: wiped on reboot, no timestamps, never leaves
+the TV. Example: on 2026-11-08 the log ended with `target ... connection
+ended: connection closed` / `exiting (error)` at 22:50: the F1TV page went
+away, but nothing says whether it crashed or was closed.
+
+### What the TV's own syslog already gives (since 2026-11-08)
+
+Glasshouse forwards the TV's system log, its own log and the kernel log to
+the PiKVM receiver: `ssh pikvm`, then
+`/var/lib/docker/appdata/syslog-receiver/logs/lgtv/YYYY-MM-DD.log` (UTC
+timestamps, 90 days). Around a crash or silence, grep a window of a few
+minutes for:
+
+- `kernel: ... Killed process` / `Out of memory`: a kernel OOM kill, the
+  memory-pressure cause found earlier. Also pushes "LG TV: OOM kill" to the
+  OnePlus (pikvm-playbook `docs/syslog-receiver.md`).
+- `sam: SAM NL_APP_LAUNCH_BEGIN {"app_id": ...}`: app launches, e.g.
+  Netflix/YouTube being (re)preloaded just before a crash, or the home
+  screen launching right after one.
+- `kernel: de ... ERR` / `WAR` lines (video decoder/display engine errors
+  are kept, the debug chatter is filtered out).
+- HA's history of `sensor.lg_g5_active_app` (Glasshouse): the exact moment
+  F1TV left the foreground.
+
+Limits: the TV's system log only records launches, not app closes or crash
+reasons, nothing from inside the F1TV page, and LG's own crash dumps
+(`/var/spool/faultmanager/crash/`, newest 2026-09-25) don't seem to capture
+these crashes.
+
+### What to build (in this order)
+
+1. **Ship the daemons' own lines to syslog.** A small helper in
+   `gpradio_overlay.py` and `loginfill.py` sends each log line as RFC 5424
+   UDP to the PiKVM receiver too (hostname `lgtv`, app name `gpradio` /
+   `f1tv`), with a real timestamp, so they land in `logs/lgtv/` on the same
+   timeline as the kernel and app-launch lines. Read the server from a
+   config file the lgtv playbook deploys (e.g. next to
+   `/var/lib/webosbrew/tv-credentials.json`), never hardcode the PiKVM
+   address in this public repo; no file = local log only.
+   - Silent minute, read from the existing monitor line:
+     - feed bytes stop: network/stream outage (stall restart should log too);
+     - sink-input corked: PulseAudio paused it (e.g. F1TV's video audio taking over);
+     - data flowing and not corked: the broadcast itself went quiet.
+   - Add a real silence detector: GStreamer's `level` element in the
+     pipeline (`gst-launch -m` prints its messages), log when RMS stays near
+     silence for more than 5 s. Separates "dead air" from "nothing playing".
+2. **Tell a crash from a close.** The daemon already holds a CDP websocket to
+   the F1TV page. Subscribe to `Inspector.targetCrashed` (renderer crash) and
+   log `Inspector.detached`'s reason. At that moment log a memory snapshot:
+   `MemAvailable`, swap, and the top 5 processes by RSS (shows whether
+   Netflix/YouTube came back).
+3. **Page-side errors.** In the injected page JS: `window.onerror`,
+   `unhandledrejection`, and video element `error` (`MediaError.code`),
+   `stalled`, `waiting`, relayed to the daemon via the existing
+   `console.log` marker channel.
+4. Optional: an HA push "LG TV: F1TV crashed (renderer crash, MemAvailable
+   X MB)" when step 2 sees a crash, not a normal close.
+
+Steps 1-2 cover both problems and are mostly plumbing (the detection already
+exists). Test live on the TV before committing, as AGENTS.md requires. The
+same crash part (steps 1-3, `loginfill.py` only) applies to `f1tv-webos`.
+
 ## Open
 
 - F1TV's own video stream occasionally crashes the app on start (same
